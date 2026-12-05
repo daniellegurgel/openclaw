@@ -10,6 +10,30 @@
  *   2. Check de handoff (não responder se humano assumiu a conversa)
  *   3. Filtro anti-loop AND em vez de OR (mais rigoroso)
  *   4. Hash determinístico no fallback de messageId (dedup mais confiável)
+ * Revisado em: 2026-12-05 — cada caixa de entrada do Chatwoot pode ter o seu agente:
+ *   5. O agente é escolhido pela caixa de entrada, pelos vínculos (bindings) nativos
+ *      do OpenClaw — ver escolherAgenteDaCaixa()
+ *   6. Mensagem de falha técnica neutra (servia só à Neurotrading: citava o WhatsApp)
+ *
+ * -----------------------------------------------------------------------------
+ * POR QUE CADA CAIXA PODE TER O SEU AGENTE (2026-12-05)
+ * -----------------------------------------------------------------------------
+ * O mesmo Chatwoot atende sites de projetos diferentes. A LP das masterclasses
+ * da Neurotrading é atendida pelo Fellipe; o site do Verde das Cidades
+ * (verdedascidades.com.br) é atendido pela Olivia. Quem escreve no site do Verde
+ * não pode ser atendido pelo vendedor da Neurotrading, e vice-versa.
+ *
+ * Até aqui, toda mensagem de widget ia para o agente padrão (o primeiro de
+ * agents.list, o Fellipe). Agora o canal olha de qual caixa de entrada a mensagem
+ * veio e procura um vínculo em `bindings` no openclaw.json:
+ *
+ *   { "agentId": "olivia", "match": { "channel": "chatwoot", "accountId": "3" } }
+ *
+ * (accountId = número da caixa de entrada no Chatwoot, entre aspas)
+ *
+ * Caixa sem vínculo continua indo para o agente padrão — a LP não muda.
+ * Vínculo sem caixa (sem accountId, ou com "*") não é considerado: aqui o vínculo
+ * só vale quando cita a caixa.
  *
  * -----------------------------------------------------------------------------
  * CONTEXTO DE NEGÓCIO
@@ -20,19 +44,21 @@
  *
  * Este módulo implementa o CAMINHO INVERSO: quando um visitante envia uma mensagem
  * pelo widget do Chatwoot no site, o webhook do AgentBot é disparado para cá.
- * O handler recebe a mensagem, invoca o agente IA (Fellipe) via o mesmo pipeline
- * de agente isolado (runCronIsolatedAgentTurn), e envia a resposta de volta
- * ao Chatwoot via API REST (enviarMensagemChatwoot).
+ * O handler recebe a mensagem, invoca o agente IA da caixa de entrada (Fellipe na
+ * LP da Neurotrading, Olivia no site do Verde) via o mesmo pipeline de agente
+ * isolado (runCronIsolatedAgentTurn), e envia a resposta de volta ao Chatwoot
+ * via API REST (enviarMensagemChatwoot).
  *
  * Fluxo completo:
  *   1. Visitante digita no widget do site → Chatwoot recebe
  *   2. Chatwoot dispara AgentBot webhook → POST /hooks/chatwoot-inbound
  *   3. Este handler valida, deduplica, extrai dados
- *   4. Verifica se a conversa está em handoff (humano assumiu)
- *   5. Serializa por conversa (mutex — uma mensagem por vez por conversa)
- *   6. Invoca o agente Fellipe via runCronIsolatedAgentTurn (deliver=false)
- *   7. Captura o texto de resposta do agente
- *   8. Envia a resposta de volta ao Chatwoot via enviarMensagemChatwoot
+ *   4. Serializa por conversa (mutex — uma mensagem por vez por conversa)
+ *   5. Verifica se a conversa está em handoff (humano assumiu)
+ *   6. Escolhe o agente pela caixa de entrada (vínculos do openclaw.json)
+ *   7. Invoca o agente via runCronIsolatedAgentTurn (deliver=false)
+ *   8. Captura o texto de resposta do agente
+ *   9. Envia a resposta de volta ao Chatwoot via enviarMensagemChatwoot
  *
  * POR QUE não usar processMessage?
  *   processMessage é acoplado ao WhatsApp (chama espelharMensagemEntrada,
@@ -65,10 +91,14 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
+import type { OpenClawConfig } from "../config/config.js";
 import type { ChatwootConfig } from "../integrations/ponte-chatwoot.js";
 import type { SubsystemLogger } from "../logging/subsystem.js";
+import { listAgentIds, resolveDefaultAgentId } from "../agents/agent-scope.js";
 import { loadConfig } from "../config/config.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
+import { buildChannelAccountBindings } from "../routing/bindings.js";
+import { normalizeAccountId } from "../routing/session-key.js";
 
 const log = createSubsystemLogger("chatwoot-canal-entrada");
 
@@ -566,6 +596,112 @@ async function conversaEmHandoff(
 }
 
 // =============================================================================
+// Escolha do agente pela caixa de entrada
+// (Danielle Gurgel — Neurotrading, 2026-12-05)
+//
+// PROBLEMA RESOLVIDO:
+//   Cada site tem o seu atendente (LP da Neurotrading → Fellipe; site do Verde
+//   das Cidades → Olivia). O canal precisa saber quem responde a cada mensagem.
+//
+// POR QUE OS VÍNCULOS (bindings) E NÃO UMA CHAVE NOVA NO BLOCO DO CHATWOOT:
+//   O bloco integrations.chatwoot é validado em modo estrito. Uma chave nova ali
+//   faria o gateway recusar o openclaw.json inteiro em produção (e o WhatsApp do
+//   Fellipe cairia junto). Os vínculos já existem, já aceitam qualquer nome de
+//   canal, e buildChannelAccountBindings já sabe lê-los com a mesma normalização
+//   que o resto do OpenClaw usa — não reescrevemos a regra aqui.
+//
+// POR QUE RECUSAR EM VEZ DE CAIR NO AGENTE PADRÃO:
+//   O OpenClaw, quando recebe um agente que não existe, troca calado pelo agente
+//   padrão. Para um vínculo errado (erro de digitação, agente removido), isso
+//   faria o Fellipe atender o público do Verde. Responder em nome do projeto
+//   errado é pior do que não responder: nesses casos o visitante recebe a
+//   mensagem de falha técnica e o erro vai para o log.
+// =============================================================================
+
+/** Nome do canal nos vínculos (bindings) do openclaw.json. */
+const CANAL_CHATWOOT = "chatwoot";
+
+/** Resultado da escolha: o agente que responde, ou o motivo de não responder. */
+export type EscolhaDoAgente =
+  | { tipo: "agente"; agentId: string; origem: "vinculo" | "padrao" }
+  | { tipo: "recusa"; motivo: string };
+
+/**
+ * Decide qual agente responde a uma mensagem vinda de uma caixa de entrada do Chatwoot.
+ *
+ *   - caixa sem vínculo           → agente padrão (comportamento anterior)
+ *   - caixa com um vínculo        → o agente do vínculo, se ele existir em agents.list
+ *   - vínculo p/ agente inexistente → recusa
+ *   - caixa vinculada a 2+ agentes  → recusa (não há como saber quem é o dono)
+ *   - mensagem sem número de caixa  → recusa (sem a caixa não se sabe quem responde)
+ *
+ * Função pura: só lê a configuração recebida.
+ * (Danielle Gurgel — Neurotrading, 2026-12-05)
+ */
+export function escolherAgenteDaCaixa(
+  cfg: OpenClawConfig,
+  inboxId: number | undefined,
+): EscolhaDoAgente {
+  if (typeof inboxId !== "number" || !Number.isInteger(inboxId)) {
+    return { tipo: "recusa", motivo: "mensagem sem número de caixa de entrada" };
+  }
+
+  const caixa = normalizeAccountId(String(inboxId));
+  const vinculosDoChatwoot = buildChannelAccountBindings(cfg).get(CANAL_CHATWOOT);
+  const agentesDaCaixa: string[] = [];
+  for (const [agentId, caixas] of vinculosDoChatwoot ?? []) {
+    if (caixas.includes(caixa)) {
+      agentesDaCaixa.push(agentId);
+    }
+  }
+
+  if (agentesDaCaixa.length === 0) {
+    return { tipo: "agente", agentId: resolveDefaultAgentId(cfg), origem: "padrao" };
+  }
+  if (agentesDaCaixa.length > 1) {
+    return {
+      tipo: "recusa",
+      motivo: `caixa ${inboxId} vinculada a mais de um agente (${agentesDaCaixa.join(", ")})`,
+    };
+  }
+
+  const agentId = agentesDaCaixa[0];
+  if (!listAgentIds(cfg).includes(agentId)) {
+    return {
+      tipo: "recusa",
+      motivo: `caixa ${inboxId} vinculada ao agente "${agentId}", que não existe em agents.list`,
+    };
+  }
+  return { tipo: "agente", agentId, origem: "vinculo" };
+}
+
+// =============================================================================
+// Mensagem de falha técnica
+// (Danielle Gurgel — Neurotrading, 2026-12-05)
+//
+// Enviada quando o agente não pôde responder, para o visitante não ficar sem
+// retorno. Neutra de propósito: o mesmo canal atende sites de projetos
+// diferentes, então ela não pode citar canal ou contato de nenhum deles (a
+// versão anterior mandava "entrar em contato pelo WhatsApp", que é da Neurotrading).
+// =============================================================================
+const MENSAGEM_DE_FALHA =
+  "Desculpe, estou com dificuldades técnicas no momento. " +
+  "Por favor, tente novamente em alguns instantes.";
+
+/** Envia a mensagem de falha; se nem isso funcionar, só registra no log. */
+async function enviarMensagemDeFalha(
+  cfg: ReturnType<typeof loadConfig>,
+  conversationId: number,
+): Promise<void> {
+  try {
+    const enviarMensagemChatwoot = await getEnviarMensagemChatwoot();
+    await enviarMensagemChatwoot(cfg, conversationId, MENSAGEM_DE_FALHA);
+  } catch {
+    log.warn(`Falha ao enviar mensagem de falha para conv=${conversationId}`);
+  }
+}
+
+// =============================================================================
 // Handler principal
 // =============================================================================
 
@@ -679,15 +815,18 @@ export async function handleChatwootInboundWebhook(
  *
  * Fluxo:
  *   1. Verifica se a conversa está em handoff (humano assumiu)
- *   2. Constrói uma CronJob fictícia com a mensagem do visitante
- *   3. Roda o agente via runCronIsolatedAgentTurn (deliver=false)
- *   4. Captura o outputText do agente
- *   5. Envia a resposta de volta ao Chatwoot via enviarMensagemChatwoot
+ *   2. Escolhe o agente pela caixa de entrada (escolherAgenteDaCaixa)
+ *   3. Constrói uma CronJob fictícia com a mensagem do visitante
+ *   4. Roda o agente escolhido via runCronIsolatedAgentTurn (deliver=false)
+ *   5. Captura o outputText do agente
+ *   6. Envia a resposta de volta ao Chatwoot via enviarMensagemChatwoot
  *
  * Session key: "chatwoot-conv-{conversationId}"
  *   Cada conversa no Chatwoot tem uma session key única. Isso permite que o
  *   agente mantenha contexto entre mensagens da mesma conversa (o session
- *   transcript é persistido por session key).
+ *   transcript é persistido por session key). O runCronIsolatedAgentTurn
+ *   prefixa com o agente (agent:<agentId>:chatwoot-conv-{id}), então as
+ *   conversas de agentes diferentes ficam em sessões separadas.
  *
  * SERIALIZAÇÃO: esta função é chamada via enfileirarPorConversa(), ou seja,
  * NUNCA roda em paralelo para a mesma conversa. A próxima mensagem só começa
@@ -715,14 +854,12 @@ async function processarMensagemChatwoot(
   const nomeParaLog = sanitizarNomeParaLog(dados.contactName);
   const nomeParaPrompt = sanitizarNomeParaPrompt(dados.contactName);
 
-  log.info(
-    `Processando mensagem Chatwoot: session="${sessionKey}", contato="${nomeParaLog}"`,
-  );
-
   // ─── CHECK DE HANDOFF ─────────────────────────────────────────────────────
   // Antes de chamar o agente, verifica se a conversa está sob controle humano.
   // Se estiver, o bot fica quieto — o humano está respondendo.
-  // (Danielle Gurgel — Neurotrading, 2026-03-11 — correção pós-revisão)
+  // Vem ANTES da escolha do agente: com um humano atendendo, nem a mensagem de
+  // falha pode ser enviada. (Danielle Gurgel — Neurotrading, 2026-03-11; ordem
+  // revista em 2026-12-05)
   // ─────────────────────────────────────────────────────────────────────────
   const emHandoff = await conversaEmHandoff(cwCfg, dados.conversationId);
   if (emHandoff) {
@@ -731,6 +868,27 @@ async function processarMensagemChatwoot(
     );
     return;
   }
+
+  // ─── ESCOLHA DO AGENTE ────────────────────────────────────────────────────
+  // Quem responde depende da caixa de entrada (site) de onde a mensagem veio.
+  // Se a configuração não permite saber com certeza, ninguém responde em nome
+  // do projeto errado: o visitante recebe a mensagem de falha e o erro vai
+  // para o log. (Danielle Gurgel — Neurotrading, 2026-12-05)
+  // ─────────────────────────────────────────────────────────────────────────
+  const escolha = escolherAgenteDaCaixa(cfg, dados.inboxId);
+  if (escolha.tipo === "recusa") {
+    log.error(
+      `Mensagem de conv=${dados.conversationId} sem agente: ${escolha.motivo}. ` +
+        `Confira os vínculos (bindings) do canal "${CANAL_CHATWOOT}" no openclaw.json.`,
+    );
+    await enviarMensagemDeFalha(cfg, dados.conversationId);
+    return;
+  }
+
+  log.info(
+    `Processando mensagem Chatwoot: session="${sessionKey}", contato="${nomeParaLog}", ` +
+      `caixa=${dados.inboxId}, agente=${escolha.agentId} (${escolha.origem})`,
+  );
 
   // Importar dependências via lazy-init (evita import circular)
   const runCronIsolatedAgentTurn = await getRunCronIsolatedAgentTurn();
@@ -775,43 +933,26 @@ async function processarMensagemChatwoot(
       job,
       message: mensagemParaAgente,
       sessionKey,
-      // agentId undefined = usa o agente padrão (Fellipe)
+      // Agente escolhido pela caixa de entrada (ver escolherAgenteDaCaixa).
+      // A sessão fica separada por agente: agent:<agentId>:chatwoot-conv-<id>.
+      agentId: escolha.agentId,
       lane: "chatwoot-inbound",
     });
   } catch (err) {
     log.error(
-      `Falha ao rodar agente para conv=${dados.conversationId}: ${err instanceof Error ? err.message : String(err)}`,
+      `Falha ao rodar agente ${escolha.agentId} para conv=${dados.conversationId}: ${err instanceof Error ? err.message : String(err)}`,
     );
-    // Tenta enviar mensagem de fallback para o visitante não ficar sem resposta
-    try {
-      await enviarMensagemChatwoot(
-        cfg,
-        dados.conversationId,
-        "Desculpe, estou com dificuldades técnicas no momento. " +
-          "Por favor, tente novamente em alguns instantes ou entre em contato pelo WhatsApp.",
-      );
-    } catch {
-      log.warn(`Falha ao enviar mensagem de fallback para conv=${dados.conversationId}`);
-    }
+    // Visitante não fica sem resposta
+    await enviarMensagemDeFalha(cfg, dados.conversationId);
     return;
   }
 
   // Verificar resultado do agente
   if (resultado.status === "error") {
     log.warn(
-      `Agente retornou erro para conv=${dados.conversationId}: ${resultado.error ?? "desconhecido"}`,
+      `Agente ${escolha.agentId} retornou erro para conv=${dados.conversationId}: ${resultado.error ?? "desconhecido"}`,
     );
-    // Tenta enviar mensagem de fallback
-    try {
-      await enviarMensagemChatwoot(
-        cfg,
-        dados.conversationId,
-        "Desculpe, estou com dificuldades técnicas no momento. " +
-          "Por favor, tente novamente em alguns instantes ou entre em contato pelo WhatsApp.",
-      );
-    } catch {
-      log.warn(`Falha ao enviar mensagem de fallback para conv=${dados.conversationId}`);
-    }
+    await enviarMensagemDeFalha(cfg, dados.conversationId);
     return;
   }
 
