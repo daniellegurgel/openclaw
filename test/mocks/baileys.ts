@@ -13,6 +13,7 @@ export type MockBaileysSocket = {
 export type MockBaileysModule = {
   DisconnectReason: { loggedOut: number };
   fetchLatestBaileysVersion: ReturnType<typeof vi.fn>;
+  fetchLatestWaWebVersion: ReturnType<typeof vi.fn>;
   makeCacheableSignalKeyStore: ReturnType<typeof vi.fn>;
   makeWASocket: ReturnType<typeof vi.fn>;
   useMultiFileAuthState: ReturnType<typeof vi.fn>;
@@ -43,7 +44,10 @@ export function createMockBaileys(): {
 
   const mod: MockBaileysModule = {
     DisconnectReason: { loggedOut: 401 },
-    fetchLatestBaileysVersion: vi.fn().mockResolvedValue({ version: [1, 2, 3] }),
+    fetchLatestBaileysVersion: vi.fn().mockResolvedValue({ version: [1, 2, 3], isLatest: false }),
+    fetchLatestWaWebVersion: vi
+      .fn()
+      .mockResolvedValue({ version: [2, 3000, 1057583332], isLatest: true }),
     makeCacheableSignalKeyStore: vi.fn((keys: unknown) => keys),
     makeWASocket,
     useMultiFileAuthState: vi.fn(async () => ({

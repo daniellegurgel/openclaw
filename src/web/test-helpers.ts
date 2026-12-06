@@ -78,6 +78,8 @@ export function resetBaileysMocks() {
   // @ts-expect-error
   baileys.fetchLatestBaileysVersion = vi.fn(recreated.mod.fetchLatestBaileysVersion);
   // @ts-expect-error
+  baileys.fetchLatestWaWebVersion = vi.fn(recreated.mod.fetchLatestWaWebVersion);
+  // @ts-expect-error
   baileys.makeCacheableSignalKeyStore = vi.fn(recreated.mod.makeCacheableSignalKeyStore);
 }
 

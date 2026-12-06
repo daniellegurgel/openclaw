@@ -1,9 +1,11 @@
 import {
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   makeWASocket,
   useMultiFileAuthState,
+  type WAVersion,
 } from "@whiskeysockets/baileys";
 import { randomUUID } from "node:crypto";
 import fsSync from "node:fs";
@@ -87,6 +89,55 @@ async function safeSaveCreds(
   }
 }
 
+// =============================================================================
+// Versão do WhatsApp Web com que o OpenClaw se conecta
+// (Danielle Gurgel — Neurotrading, 2026-12-06)
+//
+// PROBLEMA RESOLVIDO:
+//   Ao conectar, o OpenClaw diz ao WhatsApp qual versão do WhatsApp Web ele é. O
+//   WhatsApp recusa versão antiga demais: fecha a conexão e, a cada nova tentativa,
+//   responde 405 ("Connection Failure"). Foi o que derrubou o WhatsApp do Fellipe
+//   (atendimento da Neurotrading) em 05/12/2026 às 19:15 de Brasília — e o vigia
+//   reiniciando o gateway a cada 5 minutos não resolvia, porque toda tentativa
+//   saía com a mesma versão velha.
+//
+// POR QUE A VERSÃO VEM DO PRÓPRIO WHATSAPP:
+//   Antes, o número vinha de fetchLatestBaileysVersion(), que lê um arquivo no
+//   GitHub da biblioteca Baileys. Esse arquivo deixou de existir (404), e a função
+//   passou a devolver, sem avisar, o número embutido na biblioteca — que envelhece
+//   enquanto o OpenClaw roda. fetchLatestWaWebVersion() lê o número publicado pelo
+//   próprio WhatsApp Web: a mesma fonte que decide o que é aceito.
+//
+// SE O WHATSAPP WEB NÃO RESPONDER:
+//   Volta ao caminho anterior (fetchLatestBaileysVersion) e registra no log a versão
+//   usada e o motivo, para que uma nova recusa 405 seja explicável pelo log.
+// =============================================================================
+
+/** Quanto esperar pelo número da versão antes de voltar ao caminho anterior. */
+const TEMPO_LIMITE_DA_VERSAO_MS = 10_000;
+
+async function resolverVersaoDoWhatsAppWeb(
+  logger: ReturnType<typeof getChildLogger>,
+): Promise<WAVersion> {
+  const doWhatsApp = await fetchLatestWaWebVersion({
+    signal: AbortSignal.timeout(TEMPO_LIMITE_DA_VERSAO_MS),
+  });
+  if (doWhatsApp.isLatest) {
+    logger.info({ versao: doWhatsApp.version.join(".") }, "versão do WhatsApp Web lida do WhatsApp");
+    return doWhatsApp.version;
+  }
+  const daBiblioteca = await fetchLatestBaileysVersion();
+  logger.warn(
+    {
+      versao: daBiblioteca.version.join("."),
+      versaoAtualDaBiblioteca: daBiblioteca.isLatest,
+      motivo: formatError(doWhatsApp.error),
+    },
+    "não consegui ler a versão do WhatsApp Web; usando a da biblioteca Baileys",
+  );
+  return daBiblioteca.version;
+}
+
 /**
  * Create a Baileys socket backed by the multi-file auth store we keep on disk.
  * Consumers can opt into QR printing for interactive login flows.
@@ -108,7 +159,7 @@ export async function createWaSocket(
   const sessionLogger = getChildLogger({ module: "web-session" });
   maybeRestoreCredsFromBackup(authDir);
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
-  const { version } = await fetchLatestBaileysVersion();
+  const version = await resolverVersaoDoWhatsAppWeb(sessionLogger);
   const sock = makeWASocket({
     auth: {
       creds: state.creds,

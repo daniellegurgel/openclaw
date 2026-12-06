@@ -39,6 +39,33 @@ describe("web session", () => {
     expect(saveCreds).toHaveBeenCalled();
   });
 
+  // A versão com que o OpenClaw se apresenta ao WhatsApp vem do próprio WhatsApp
+  // Web; versão velha é recusada com 405 (queda de 05/12/2026).
+  // (Danielle Gurgel — Neurotrading, 2026-12-06)
+  it("conecta com a versão publicada pelo WhatsApp Web", async () => {
+    await createWaSocket(false, false);
+    const makeWASocket = baileys.makeWASocket as ReturnType<typeof vi.fn>;
+    expect(makeWASocket.mock.calls[0][0]).toMatchObject({ version: [2, 3000, 1057583332] });
+    const fetchWaWeb = baileys.fetchLatestWaWebVersion as ReturnType<typeof vi.fn>;
+    expect(fetchWaWeb).toHaveBeenCalledWith(
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(baileys.fetchLatestBaileysVersion).not.toHaveBeenCalled();
+  });
+
+  it("usa a versão da biblioteca quando o WhatsApp Web não responde", async () => {
+    const fetchWaWeb = baileys.fetchLatestWaWebVersion as ReturnType<typeof vi.fn>;
+    fetchWaWeb.mockResolvedValueOnce({
+      version: [9, 9, 9],
+      isLatest: false,
+      error: new Error("Failed to fetch sw.js"),
+    });
+    await createWaSocket(false, false);
+    const makeWASocket = baileys.makeWASocket as ReturnType<typeof vi.fn>;
+    expect(makeWASocket.mock.calls[0][0]).toMatchObject({ version: [1, 2, 3] });
+    expect(baileys.fetchLatestBaileysVersion).toHaveBeenCalledTimes(1);
+  });
+
   it("waits for connection open", async () => {
     const ev = new EventEmitter();
     const promise = waitForWaConnection({ ev } as unknown as ReturnType<
