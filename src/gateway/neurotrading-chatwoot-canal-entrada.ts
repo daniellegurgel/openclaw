@@ -14,6 +14,25 @@
  *   5. O agente é escolhido pela caixa de entrada, pelos vínculos (bindings) nativos
  *      do OpenClaw — ver escolherAgenteDaCaixa()
  *   6. Mensagem de falha técnica neutra (servia só à Neurotrading: citava o WhatsApp)
+ * Revisado em: 2026-12-07 — cada projeto tem a sua conta no Chatwoot:
+ *   7. A resposta, o check de handoff e a memória usam a conta de onde a mensagem veio
+ *      — ver "POR QUE A CONTA DA CONVERSA", logo abaixo
+ *
+ * -----------------------------------------------------------------------------
+ * POR QUE A CONTA DA CONVERSA (2026-12-07)
+ * -----------------------------------------------------------------------------
+ * O Verde das Cidades ganhou conta própria no Chatwoot (conta 2), separada da
+ * Neurotrading (conta 1): dentro de uma conta, o Chatwoot junta contatos com o mesmo
+ * e-mail, e o visitante do Verde viraria o cliente da Neurotrading de mesmo e-mail.
+ *
+ * Duas consequências para este canal:
+ *   - A resposta tem de ir para a conta de onde a mensagem veio (payload.account.id).
+ *     Antes ia sempre para integrations.chatwoot.accountId, que continua sendo a
+ *     conta do espelho do WhatsApp (ponte-chatwoot.ts) e não é mais lida aqui.
+ *   - O número da conversa que chega no webhook recomeça do 1 em cada conta. A
+ *     memória da agente e a fila por conversa passam a levar a conta junto
+ *     (chaveDaConversa), senão a conversa 5 do Verde continuaria a 5 da Neurotrading.
+ * Mensagem sem conta é ignorada (e logada): sem ela não há onde responder.
  *
  * -----------------------------------------------------------------------------
  * POR QUE CADA CAIXA PODE TER O SEU AGENTE (2026-12-05)
@@ -79,8 +98,9 @@
  *   - Resposta HTTP 200 imediata (fire-and-forget para processamento)
  *   - Deduplicação por message ID do Chatwoot (Map com TTL 10 min)
  *   - Filtro anti-loop com AND: exige message_type=incoming E sender.type=contact
- *   - Session key baseada no conversation ID: "chatwoot-conv-{id}"
- *   - Mutex por conversationId: garante ordem de processamento por conversa
+ *   - Session key pela conta e pelo número da conversa: "chatwoot-{conta}-conv-{id}"
+ *     (até 2026-12-07 era "chatwoot-conv-{id}" — ver chaveDaConversa)
+ *   - Mutex por conversa (mesma chave): garante ordem de processamento por conversa
  *   - Check de handoff antes de processar: se humano assumiu, bot fica quieto
  *   - Hash determinístico para fallback de messageId (dedup confiável)
  *   - Sem HMAC: o Chatwoot AgentBot webhook não envia assinatura — autenticação
@@ -92,7 +112,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import type { OpenClawConfig } from "../config/config.js";
-import type { ChatwootConfig } from "../integrations/ponte-chatwoot.js";
+import type { ChatwootConfig, ConversaChatwoot } from "../integrations/ponte-chatwoot.js";
 import type { SubsystemLogger } from "../logging/subsystem.js";
 import { listAgentIds, resolveDefaultAgentId } from "../agents/agent-scope.js";
 import { loadConfig } from "../config/config.js";
@@ -142,37 +162,56 @@ setInterval(() => {
 //   O OpenClaw roda como processo ÚNICO (não PM2 cluster, não replicado).
 //   Em single-process Node, Map com encadeamento de Promises funciona
 //   perfeitamente — cada mensagem espera a anterior no mesmo event loop.
+//
+// A fila é por chaveDaConversa (conta + número) desde 2026-12-07: o número sozinho
+// se repete entre as contas do Chatwoot.
 // =============================================================================
-const conversationLocks = new Map<number, Promise<void>>();
+const conversationLocks = new Map<string, Promise<void>>();
 
 /**
- * Enfileira uma tarefa para ser executada sequencialmente por conversationId.
+ * Chave da conversa no OpenClaw: dá nome à sessão (a memória da agente) e à fila.
+ *
+ * Leva a conta porque o número da conversa recomeça do 1 em cada conta do Chatwoot
+ * (ver ConversaChatwoot): sem a conta, a conversa 5 do Verde das Cidades continuaria
+ * a memória da conversa 5 da Neurotrading.
+ *
+ * Mudou em 2026-12-07 (era "chatwoot-conv-{número}"). As sessões no formato antigo
+ * deixam de ser usadas; a memória do chat só funcionava desde a manhã desse dia.
+ *
+ * (Danielle Gurgel — Neurotrading, 2026-12-07)
+ */
+export function chaveDaConversa(conversa: ConversaChatwoot): string {
+  return `chatwoot-${conversa.accountId}-conv-${conversa.conversationId}`;
+}
+
+/**
+ * Enfileira uma tarefa para ser executada sequencialmente por conversa.
  * Se já há uma tarefa rodando para esta conversa, a nova espera ela terminar.
  * Se não há, executa imediatamente.
  *
  * Após a execução (sucesso ou erro), limpa o lock se não há mais tarefas atrás.
  *
- * (Danielle Gurgel — Neurotrading, 2026-03-11)
+ * (Danielle Gurgel — Neurotrading, 2026-03-11; chave com a conta em 2026-12-07)
  */
-function enfileirarPorConversa(conversationId: number, tarefa: () => Promise<void>): void {
-  const lockAtual = conversationLocks.get(conversationId) ?? Promise.resolve();
+function enfileirarPorConversa(chave: string, tarefa: () => Promise<void>): void {
+  const lockAtual = conversationLocks.get(chave) ?? Promise.resolve();
 
   const novaProm = lockAtual
     .then(() => tarefa())
     .catch((err) => {
-      log.error(`Erro na fila de conv=${conversationId}`, {
+      log.error(`Erro na fila de ${chave}`, {
         error: err instanceof Error ? err.stack : String(err),
       });
     })
     .finally(() => {
       // Limpa o lock se esta é a última tarefa encadeada
-      // (se outra tarefa foi adicionada depois, conversationLocks[id] !== novaProm)
-      if (conversationLocks.get(conversationId) === novaProm) {
-        conversationLocks.delete(conversationId);
+      // (se outra tarefa foi adicionada depois, conversationLocks[chave] !== novaProm)
+      if (conversationLocks.get(chave) === novaProm) {
+        conversationLocks.delete(chave);
       }
     });
 
-  conversationLocks.set(conversationId, novaProm);
+  conversationLocks.set(chave, novaProm);
 }
 
 // =============================================================================
@@ -315,13 +354,15 @@ function lerBodyCru(req: IncomingMessage, maxBytes: number): Promise<Buffer | nu
  * Retorna null se desabilitada ou incompleta.
  * Diferente de obterConfigChatwoot em ponte-chatwoot.ts, aqui NÃO exigimos inboxId
  * porque o canal de entrada aceita mensagens de qualquer inbox.
+ * Desde 2026-12-07 também não exigimos accountId: a conta vem de cada mensagem
+ * (ver "POR QUE A CONTA DA CONVERSA", no topo).
  * (Danielle Gurgel — Neurotrading, 2026-03-11)
  */
 function obterConfigChatwootEntrada(cfg: {
   integrations?: { chatwoot?: ChatwootConfig };
 }): ChatwootConfig | null {
   const cw = cfg.integrations?.chatwoot;
-  if (!cw?.enabled || !cw.baseUrl || !cw.apiToken || !cw.accountId) {
+  if (!cw?.enabled || !cw.baseUrl || !cw.apiToken) {
     return null;
   }
   return cw;
@@ -346,13 +387,24 @@ function obterConfigChatwootEntrada(cfg: {
  * (Danielle Gurgel — Neurotrading, 2026-03-11 — correção pós-revisão)
  */
 function gerarHashDeterministico(
-  conversationId: number,
+  conversa: ConversaChatwoot,
   content: string,
   senderId?: number,
 ): string {
-  const entrada = `${conversationId}|${senderId ?? "anon"}|${content}`;
+  // A conta entra desde 2026-12-07: o número da conversa se repete entre contas.
+  const entrada = `${chaveDaConversa(conversa)}|${senderId ?? "anon"}|${content}`;
   return `chatwoot-hash-${createHash("sha256").update(entrada).digest("hex").slice(0, 16)}`;
 }
+
+/** O que o canal usa de uma mensagem do visitante: a conversa (conta + número) e o resto. */
+type DadosMensagemChatwoot = ConversaChatwoot & {
+  messageId: string;
+  content: string;
+  contactName: string;
+  contactPhone: string | undefined;
+  contactEmail: string | undefined;
+  inboxId: number | undefined;
+};
 
 /**
  * Valida o payload do webhook e extrai os dados relevantes.
@@ -370,18 +422,14 @@ function gerarHashDeterministico(
  *   para maior rigidez. Se o Chatwoot enviar payload inconsistente, logamos
  *   e ignoramos — melhor rejeitar do que arriscar loop.
  *
+ * CORREÇÃO 2026-12-07: exige a conta (payload.account.id). Sem ela não há onde
+ *   responder — ver "POR QUE A CONTA DA CONVERSA", no topo.
+ *
  * (Danielle Gurgel — Neurotrading, 2026-03-11)
  */
-function extrairDadosMensagem(payload: PayloadWebhookChatwoot): {
-  messageId: string;
-  conversationId: number;
-  content: string;
-  contactName: string;
-  contactPhone: string | undefined;
-  contactEmail: string | undefined;
-  inboxId: number | undefined;
-  accountId: number | undefined;
-} | null {
+export function extrairDadosMensagem(
+  payload: PayloadWebhookChatwoot,
+): DadosMensagemChatwoot | null {
   // Filtro 1: só eventos de mensagem criada
   if (payload.event !== "message_created") {
     log.debug(`Evento ignorado: "${payload.event}" (esperado: message_created)`);
@@ -435,14 +483,25 @@ function extrairDadosMensagem(payload: PayloadWebhookChatwoot): {
     return null;
   }
 
+  // Filtro 5: precisa da conta — o número da conversa só vale dentro dela, e a resposta
+  // vai para ela. (Danielle Gurgel — Neurotrading, 2026-12-07)
+  const accountId = payload.account?.id;
+  if (typeof accountId !== "number" || !Number.isInteger(accountId) || accountId <= 0) {
+    log.warn(`Mensagem ignorada: account.id ausente ou inválido (conv=${conversationId})`);
+    return null;
+  }
+  const conversa: ConversaChatwoot = { accountId, conversationId };
+
   // Gerar messageId para deduplicação — usa o ID do Chatwoot se disponível.
   // CORREÇÃO 2026-03-11 (revisão externa): se o ID não vier, usa hash determinístico
   // em vez de randomUUID. Isso garante que retry do mesmo webhook gere o mesmo
   // messageId e seja corretamente deduplicado.
+  // O ID da mensagem não se repete entre contas (é o da tabela inteira do Chatwoot,
+  // diferente do número da conversa), então não precisa da conta.
   const messageId =
     typeof payload.id === "number"
       ? `chatwoot-msg-${payload.id}`
-      : gerarHashDeterministico(conversationId, content, payload.sender?.id);
+      : gerarHashDeterministico(conversa, content, payload.sender?.id);
 
   // Extrair dados do contato (best-effort)
   const contactName = payload.sender?.name ?? payload.contact?.name ?? "Visitante";
@@ -450,14 +509,13 @@ function extrairDadosMensagem(payload: PayloadWebhookChatwoot): {
   const contactEmail = (payload.contact?.email ?? undefined) as string | undefined;
 
   return {
+    ...conversa,
     messageId,
-    conversationId,
     content,
     contactName,
     contactPhone,
     contactEmail,
     inboxId: payload.inbox?.id,
-    accountId: payload.account?.id,
   };
 }
 
@@ -540,11 +598,14 @@ function sanitizarNomeParaPrompt(nome: string): string {
  */
 async function conversaEmHandoff(
   cwCfg: ChatwootConfig,
-  conversationId: number,
+  conversa: ConversaChatwoot,
 ): Promise<boolean> {
+  const { accountId, conversationId } = conversa;
   try {
     const baseUrl = (cwCfg.baseUrl ?? "").replace(/\/+$/, "");
-    const url = `${baseUrl}/api/v1/accounts/${cwCfg.accountId}/conversations/${conversationId}`;
+    // Conta da conversa, não a da config (2026-12-07): com a conta fixa, o check leria
+    // a conversa de mesmo número de outro projeto.
+    const url = `${baseUrl}/api/v1/accounts/${accountId}/conversations/${conversationId}`;
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000);
@@ -557,7 +618,9 @@ async function conversaEmHandoff(
       });
 
       if (!res.ok) {
-        log.warn(`Check de handoff falhou (HTTP ${res.status}) para conv=${conversationId}`);
+        log.warn(
+          `Check de handoff falhou (HTTP ${res.status}) para conta=${accountId} conv=${conversationId}`,
+        );
         return false; // fail-open: na dúvida, bot responde
       }
 
@@ -570,14 +633,16 @@ async function conversaEmHandoff(
 
       // Se conversa está resolvida, bot fica quieto
       if (data.status === "resolved") {
-        log.info(`Conversa ${conversationId} está resolvida — bot não responde`);
+        log.info(
+          `Conversa ${conversationId} (conta ${accountId}) está resolvida — bot não responde`,
+        );
         return true;
       }
 
       // Se há agente humano atribuído, bot fica quieto
       if (data.meta?.assignee?.id) {
         log.info(
-          `Conversa ${conversationId} tem agente atribuído ` +
+          `Conversa ${conversationId} (conta ${accountId}) tem agente atribuído ` +
             `(${data.meta.assignee.name ?? "?"}) — bot não responde`,
         );
         return true;
@@ -590,7 +655,7 @@ async function conversaEmHandoff(
   } catch (err) {
     // Erro de rede, timeout, etc — fail-open (bot responde)
     log.warn(
-      `Erro ao checar handoff para conv=${conversationId}: ` +
+      `Erro ao checar handoff para conta=${accountId} conv=${conversationId}: ` +
         `${err instanceof Error ? err.message : String(err)}`,
     );
     return false;
@@ -693,13 +758,13 @@ const MENSAGEM_DE_FALHA =
 /** Envia a mensagem de falha; se nem isso funcionar, só registra no log. */
 async function enviarMensagemDeFalha(
   cfg: ReturnType<typeof loadConfig>,
-  conversationId: number,
+  conversa: ConversaChatwoot,
 ): Promise<void> {
   try {
     const enviarMensagemChatwoot = await getEnviarMensagemChatwoot();
-    await enviarMensagemChatwoot(cfg, conversationId, MENSAGEM_DE_FALHA);
+    await enviarMensagemChatwoot(cfg, conversa, MENSAGEM_DE_FALHA);
   } catch {
-    log.warn(`Falha ao enviar mensagem de falha para conv=${conversationId}`);
+    log.warn(`Falha ao enviar mensagem de falha para ${chaveDaConversa(conversa)}`);
   }
 }
 
@@ -786,19 +851,21 @@ export async function handleChatwootInboundWebhook(
   processedIds.set(dados.messageId, Date.now());
 
   log.info(
-    `Mensagem recebida via Chatwoot widget: conv=${dados.conversationId}, ` +
+    `Mensagem recebida via Chatwoot widget: conta=${dados.accountId} conv=${dados.conversationId}, ` +
       `contato="${sanitizarNomeParaLog(dados.contactName)}", inbox=${dados.inboxId ?? "?"}, ` +
       `tamanho=${dados.content.length} chars`,
   );
 
   // 6. Enfileirar processamento — mutex por conversa garante ordem
   // (Danielle Gurgel — Neurotrading, 2026-03-11 — correção pós-revisão)
-  enfileirarPorConversa(dados.conversationId, async () => {
+  const chave = chaveDaConversa(dados);
+  enfileirarPorConversa(chave, async () => {
     try {
       await processarMensagemChatwoot(cfg, cwCfg, dados);
     } catch (err) {
-      log.error(`Erro ao processar mensagem Chatwoot conv=${dados.conversationId}`, {
+      log.error(`Erro ao processar mensagem Chatwoot ${chave}`, {
         error: err instanceof Error ? err.stack : String(err),
+        accountId: dados.accountId,
         conversationId: dados.conversationId,
         messageId: dados.messageId,
       });
@@ -823,12 +890,12 @@ export async function handleChatwootInboundWebhook(
  *   5. Captura o outputText do agente
  *   6. Envia a resposta de volta ao Chatwoot via enviarMensagemChatwoot
  *
- * Session key: "chatwoot-conv-{conversationId}"
+ * Session key: chaveDaConversa → "chatwoot-{conta}-conv-{número}"
  *   Cada conversa no Chatwoot tem uma session key única. Isso permite que o
  *   agente mantenha contexto entre mensagens da mesma conversa (o session
  *   transcript é persistido por session key). O runCronIsolatedAgentTurn
- *   prefixa com o agente (agent:<agentId>:chatwoot-conv-{id}), então as
- *   conversas de agentes diferentes ficam em sessões separadas.
+ *   prefixa com o agente (agent:<agentId>:chatwoot-{conta}-conv-{número}), então
+ *   as conversas de agentes diferentes ficam em sessões separadas.
  *
  * SERIALIZAÇÃO: esta função é chamada via enfileirarPorConversa(), ou seja,
  * NUNCA roda em paralelo para a mesma conversa. A próxima mensagem só começa
@@ -840,18 +907,14 @@ export async function handleChatwootInboundWebhook(
 async function processarMensagemChatwoot(
   cfg: ReturnType<typeof loadConfig>,
   cwCfg: ChatwootConfig,
-  dados: {
-    messageId: string;
-    conversationId: number;
-    content: string;
-    contactName: string;
-    contactPhone: string | undefined;
-    contactEmail: string | undefined;
-    inboxId: number | undefined;
-    accountId: number | undefined;
-  },
+  dados: DadosMensagemChatwoot,
 ): Promise<void> {
-  const sessionKey = `chatwoot-conv-${dados.conversationId}`;
+  const sessionKey = chaveDaConversa(dados);
+  // Só conta e número: o que a ponte precisa para responder (não leva o texto adiante).
+  const conversa: ConversaChatwoot = {
+    accountId: dados.accountId,
+    conversationId: dados.conversationId,
+  };
   const textoSanitizado = sanitizarTexto(dados.content);
   const nomeParaLog = sanitizarNomeParaLog(dados.contactName);
   const nomeParaPrompt = sanitizarNomeParaPrompt(dados.contactName);
@@ -863,11 +926,9 @@ async function processarMensagemChatwoot(
   // falha pode ser enviada. (Danielle Gurgel — Neurotrading, 2026-03-11; ordem
   // revista em 2026-12-05)
   // ─────────────────────────────────────────────────────────────────────────
-  const emHandoff = await conversaEmHandoff(cwCfg, dados.conversationId);
+  const emHandoff = await conversaEmHandoff(cwCfg, conversa);
   if (emHandoff) {
-    log.info(
-      `Mensagem de conv=${dados.conversationId} ignorada: conversa em handoff (humano assumiu)`,
-    );
+    log.info(`Mensagem de ${sessionKey} ignorada: conversa em handoff (humano assumiu)`);
     return;
   }
 
@@ -880,10 +941,10 @@ async function processarMensagemChatwoot(
   const escolha = escolherAgenteDaCaixa(cfg, dados.inboxId);
   if (escolha.tipo === "recusa") {
     log.error(
-      `Mensagem de conv=${dados.conversationId} sem agente: ${escolha.motivo}. ` +
+      `Mensagem de ${sessionKey} sem agente: ${escolha.motivo}. ` +
         `Confira os vínculos (bindings) do canal "${CANAL_CHATWOOT}" no openclaw.json.`,
     );
-    await enviarMensagemDeFalha(cfg, dados.conversationId);
+    await enviarMensagemDeFalha(cfg, conversa);
     return;
   }
 
@@ -908,7 +969,7 @@ async function processarMensagemChatwoot(
   const jobId = randomUUID();
   const job = {
     id: jobId,
-    name: `chatwoot-inbound-conv-${dados.conversationId}`,
+    name: `chatwoot-inbound-${sessionKey}`,
     enabled: true as const,
     createdAtMs: now,
     updatedAtMs: now,
@@ -936,7 +997,7 @@ async function processarMensagemChatwoot(
       message: mensagemParaAgente,
       sessionKey,
       // Agente escolhido pela caixa de entrada (ver escolherAgenteDaCaixa).
-      // A sessão fica separada por agente: agent:<agentId>:chatwoot-conv-<id>.
+      // A sessão fica separada por agente: agent:<agentId>:chatwoot-<conta>-conv-<número>.
       agentId: escolha.agentId,
       lane: "chatwoot-inbound",
       // Continua a conversa (a agente lembra o que já foi dito). O prazo é o da regra de
@@ -949,42 +1010,39 @@ async function processarMensagemChatwoot(
     });
   } catch (err) {
     log.error(
-      `Falha ao rodar agente ${escolha.agentId} para conv=${dados.conversationId}: ${err instanceof Error ? err.message : String(err)}`,
+      `Falha ao rodar agente ${escolha.agentId} para ${sessionKey}: ${err instanceof Error ? err.message : String(err)}`,
     );
     // Visitante não fica sem resposta
-    await enviarMensagemDeFalha(cfg, dados.conversationId);
+    await enviarMensagemDeFalha(cfg, conversa);
     return;
   }
 
   // Verificar resultado do agente
   if (resultado.status === "error") {
     log.warn(
-      `Agente ${escolha.agentId} retornou erro para conv=${dados.conversationId}: ${resultado.error ?? "desconhecido"}`,
+      `Agente ${escolha.agentId} retornou erro para ${sessionKey}: ${resultado.error ?? "desconhecido"}`,
     );
-    await enviarMensagemDeFalha(cfg, dados.conversationId);
+    await enviarMensagemDeFalha(cfg, conversa);
     return;
   }
 
   // Extrair texto da resposta do agente
   const respostaAgente = (resultado.outputText ?? "").trim();
   if (!respostaAgente) {
-    log.warn(`Agente retornou resposta vazia para conv=${dados.conversationId}`);
+    log.warn(`Agente retornou resposta vazia para ${sessionKey}`);
     return;
   }
 
   // Enviar resposta do agente de volta ao Chatwoot
-  log.info(
-    `Enviando resposta do agente para conv=${dados.conversationId} ` +
-      `(${respostaAgente.length} chars)`,
-  );
+  log.info(`Enviando resposta do agente para ${sessionKey} (${respostaAgente.length} chars)`);
 
-  const resultadoEnvio = await enviarMensagemChatwoot(cfg, dados.conversationId, respostaAgente);
+  const resultadoEnvio = await enviarMensagemChatwoot(cfg, conversa, respostaAgente);
   if (resultadoEnvio.ok) {
     log.info(
-      `Resposta enviada com sucesso para conv=${dados.conversationId} ` +
+      `Resposta enviada com sucesso para ${sessionKey} ` +
         `(messageId=${resultadoEnvio.messageId ?? "?"})`,
     );
   } else {
-    log.error(`Falha ao enviar resposta para conv=${dados.conversationId}`);
+    log.error(`Falha ao enviar resposta para ${sessionKey}`);
   }
 }

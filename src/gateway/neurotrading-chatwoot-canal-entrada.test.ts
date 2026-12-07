@@ -10,7 +10,11 @@
 
 import { describe, expect, it } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
-import { escolherAgenteDaCaixa } from "./neurotrading-chatwoot-canal-entrada.js";
+import {
+  chaveDaConversa,
+  escolherAgenteDaCaixa,
+  extrairDadosMensagem,
+} from "./neurotrading-chatwoot-canal-entrada.js";
 
 /** Configuração parecida com a de produção: Fellipe primeiro (padrão), Olivia depois. */
 function configuracao(bindings: OpenClawConfig["bindings"]): OpenClawConfig {
@@ -113,5 +117,51 @@ describe("escolherAgenteDaCaixa", () => {
       { agentId: "olivia", match: { channel: "telegram", accountId: "3" } },
     ]);
     expect(escolherAgenteDaCaixa(cfg, 3)).toMatchObject({ agentId: "fellipe", origem: "padrao" });
+  });
+});
+
+/**
+ * Cada projeto tem a sua conta no Chatwoot (1 = Neurotrading, 2 = Verde das Cidades), e o
+ * número da conversa recomeça do 1 em cada conta. A conversa só é identificada pela conta
+ * e pelo número juntos — senão a Olivia continuaria a memória de uma conversa da
+ * Neurotrading, ou responderia nela. (Danielle Gurgel — Neurotrading, 2026-12-07)
+ */
+describe("conta da conversa", () => {
+  /** Mensagem de visitante como o webhook do bot do Chatwoot manda (campos que o canal lê). */
+  function mensagemDoVisitante(conta: unknown) {
+    return {
+      event: "message_created",
+      message_type: "incoming",
+      content: "Oi",
+      id: 9001,
+      conversation: { id: 5 },
+      inbox: { id: 4 },
+      account: conta === undefined ? undefined : { id: conta },
+      sender: { id: 77, name: "Maria" },
+    } as Parameters<typeof extrairDadosMensagem>[0];
+  }
+
+  it("a mesma conversa 5 em contas diferentes são conversas diferentes", () => {
+    const daNeurotrading = chaveDaConversa({ accountId: 1, conversationId: 5 });
+    const doVerde = chaveDaConversa({ accountId: 2, conversationId: 5 });
+    expect(daNeurotrading).not.toBe(doVerde);
+    expect(doVerde).toBe("chatwoot-2-conv-5");
+  });
+
+  it("a mensagem leva a conta de onde veio", () => {
+    expect(extrairDadosMensagem(mensagemDoVisitante(2))).toMatchObject({
+      accountId: 2,
+      conversationId: 5,
+      inboxId: 4,
+      content: "Oi",
+    });
+  });
+
+  it("mensagem sem conta é ignorada: não há onde responder", () => {
+    expect(extrairDadosMensagem(mensagemDoVisitante(undefined))).toBeNull();
+  });
+
+  it.each([0, -1, 2.5, "2", null])("conta inválida (%j) é ignorada", (conta) => {
+    expect(extrairDadosMensagem(mensagemDoVisitante(conta))).toBeNull();
   });
 });

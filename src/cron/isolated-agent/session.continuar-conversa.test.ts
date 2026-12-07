@@ -16,7 +16,7 @@ import type { OpenClawConfig } from "../../config/config.js";
 import { clearSessionStoreCacheForTest, type SessionEntry } from "../../config/sessions.js";
 import { resolveCronSession } from "./session.js";
 
-const CHAVE = "agent:olivia:chatwoot-conv-487";
+const CHAVE = "agent:olivia:chatwoot-2-conv-487";
 const UM_DIA_MS = 24 * 60 * 60 * 1000;
 const AGORA = Date.UTC(2026, 11, 7, 12, 0, 0);
 

@@ -242,7 +242,9 @@ function obterConfigChatwoot(cfg: {
 /**
  * Obtém config mínima do Chatwoot para envio direto de mensagem.
  * NÃO exige inboxId — enviar mensagem numa conversa já existente
- * só precisa de baseUrl + apiToken + accountId.
+ * só precisa de baseUrl + apiToken.
+ * Desde 2026-12-07 também NÃO exige accountId: a conta vem da conversa
+ * (ver ConversaChatwoot), e o accountId da config é só o do espelho do WhatsApp.
  *
  * CORREÇÃO 2026-03-11 (revisão externa):
  *   enviarMensagemChatwoot usava obterConfigChatwoot que exige inboxId.
@@ -255,7 +257,7 @@ function obterConfigChatwootEnvio(cfg: {
   integrations?: { chatwoot?: ChatwootConfig };
 }): ChatwootConfig | null {
   const cw = cfg.integrations?.chatwoot;
-  if (!cw?.enabled || !cw.baseUrl || !cw.apiToken || !cw.accountId) {
+  if (!cw?.enabled || !cw.baseUrl || !cw.apiToken) {
     return null;
   }
   return cw;
@@ -605,6 +607,18 @@ export function espelharMensagemSaida(
 export type ErroEnvioChatwoot = "config" | "invalid_input" | "http" | "timeout" | "network";
 
 /**
+ * Onde fica uma conversa no Chatwoot: a conta e o número da conversa dentro da conta.
+ *
+ * POR QUE OS DOIS JUNTOS (Danielle Gurgel — Neurotrading, 2026-12-07):
+ *   O mesmo Chatwoot tem uma conta por projeto (1 = Neurotrading, 2 = Verde das Cidades),
+ *   para que os contatos de um projeto não se misturem com os do outro (o Chatwoot junta
+ *   contatos com o mesmo e-mail dentro da conta). E o número da conversa que chega no
+ *   webhook recomeça do 1 em cada conta: a conversa 5 da Neurotrading e a conversa 5 do
+ *   Verde são conversas diferentes. Só o par (conta, número) diz qual é a conversa.
+ */
+export type ConversaChatwoot = { accountId: number; conversationId: number };
+
+/**
  * Envia uma mensagem para uma conversa no Chatwoot.
  * Usado pelo canal de entrada do widget para responder ao visitante.
  *
@@ -616,24 +630,30 @@ export type ErroEnvioChatwoot = "config" | "invalid_input" | "http" | "timeout" 
  *   - Usa obterConfigChatwootEntrada em vez de obterConfigChatwoot.
  *     obterConfigChatwoot exige inboxId, que é necessário para criar contatos/conversas
  *     (espelhamento), mas NÃO para enviar mensagem numa conversa já existente.
- *     Envio direto só precisa de baseUrl + apiToken + accountId.
  *   - Retorna tipo de erro tipado (ErroEnvioChatwoot) para o chamador poder
  *     decidir o que fazer (retry em timeout, ignorar em config, etc).
  *
- * @param cfg            - Config geral do OpenClaw (precisa ter integrations.chatwoot)
- * @param conversationId - ID numérico da conversa no Chatwoot
- * @param texto          - Texto da mensagem a enviar
- * @returns              - { ok: true, messageId } se enviou, { ok: false, error } se falhou
+ * CORREÇÃO 2026-12-07: a resposta vai para a conta de onde a conversa veio, e não mais
+ *   para `integrations.chatwoot.accountId` (que é a conta do espelho do WhatsApp, a da
+ *   Neurotrading). Com a conta fixa, a resposta a uma conversa do Verde cairia na conversa
+ *   de mesmo número da Neurotrading. O token é o da usuária da integração, que é
+ *   administradora das duas contas.
  *
- * (Danielle Gurgel — Neurotrading, 2026-03-11)
+ * @param cfg      - Config geral do OpenClaw (precisa ter integrations.chatwoot)
+ * @param conversa - Conta e número da conversa no Chatwoot (ver ConversaChatwoot)
+ * @param texto    - Texto da mensagem a enviar
+ * @returns        - { ok: true, messageId } se enviou, { ok: false, error } se falhou
+ *
+ * (Danielle Gurgel — Neurotrading, 2026-03-11; conta da conversa em 2026-12-07)
  */
 export async function enviarMensagemChatwoot(
   cfg: { integrations?: { chatwoot?: ChatwootConfig } },
-  conversationId: number,
+  conversa: ConversaChatwoot,
   texto: string,
 ): Promise<{ ok: true; messageId?: number } | { ok: false; error: ErroEnvioChatwoot }> {
-  // CORREÇÃO: usa config mínima (sem exigir inboxId).
-  // Para enviar mensagem numa conversa existente, só precisamos de baseUrl + apiToken + accountId.
+  // CORREÇÃO: usa config mínima (sem exigir inboxId nem accountId).
+  // Para enviar mensagem numa conversa existente, só precisamos de baseUrl + apiToken;
+  // a conta vem da própria conversa.
   const cw = obterConfigChatwootEnvio(cfg);
   if (!cw) {
     log.warn("enviarMensagemChatwoot: integração Chatwoot não configurada/habilitada");
@@ -641,7 +661,12 @@ export async function enviarMensagemChatwoot(
   }
 
   // Validação de entrada — defesa contra chamadas com dados inválidos
-  if (typeof conversationId !== "number" || conversationId <= 0) {
+  const { accountId, conversationId } = conversa;
+  if (!Number.isInteger(accountId) || accountId <= 0) {
+    log.warn(`enviarMensagemChatwoot: conta inválida (${accountId})`);
+    return { ok: false, error: "invalid_input" };
+  }
+  if (!Number.isInteger(conversationId) || conversationId <= 0) {
     log.warn(`enviarMensagemChatwoot: conversationId inválido (${conversationId})`);
     return { ok: false, error: "invalid_input" };
   }
@@ -653,8 +678,9 @@ export async function enviarMensagemChatwoot(
   }
 
   try {
+    // A conta da URL é a da conversa (ver ConversaChatwoot), não a do espelho do WhatsApp.
     const resultado = (await requisicaoChatwoot(
-      cw,
+      { ...cw, accountId },
       `/conversations/${conversationId}/messages`,
       "POST",
       {
@@ -666,7 +692,7 @@ export async function enviarMensagemChatwoot(
 
     const messageId = resultado?.id;
     log.info(
-      `enviarMensagemChatwoot: mensagem enviada para conv=${conversationId} ` +
+      `enviarMensagemChatwoot: mensagem enviada para conta=${accountId} conv=${conversationId} ` +
       `(messageId=${messageId ?? "?"}, ${textoSafe.length} chars)`,
     );
     return { ok: true, messageId: messageId ?? undefined };
@@ -683,7 +709,7 @@ export async function enviarMensagemChatwoot(
     }
 
     log.warn(
-      `enviarMensagemChatwoot falhou (conv=${conversationId}, tipo=${tipoErro}): ` +
+      `enviarMensagemChatwoot falhou (conta=${accountId} conv=${conversationId}, tipo=${tipoErro}): ` +
       `${err instanceof Error ? err.message : String(err)}`,
     );
     return { ok: false, error: tipoErro };
