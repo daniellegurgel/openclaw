@@ -135,6 +135,8 @@ setInterval(() => {
 //   Map<conversationId, Promise> que encadeia processamentos sequencialmente.
 //   Cada nova mensagem espera a anterior terminar antes de começar.
 //   Isso garante que o agente vê o histórico completo a cada turno.
+//   (Correção 07/12/2026: até esta data o histórico NÃO existia — o executor abria uma
+//   sessão nova a cada mensagem. Ver `continueSession` na chamada do agente, abaixo.)
 //
 // POR QUE Map e não Redis?
 //   O OpenClaw roda como processo ÚNICO (não PM2 cluster, não replicado).
@@ -937,6 +939,11 @@ async function processarMensagemChatwoot(
       // A sessão fica separada por agente: agent:<agentId>:chatwoot-conv-<id>.
       agentId: escolha.agentId,
       lane: "chatwoot-inbound",
+      // Continua a conversa (a agente lembra o que já foi dito) até o prazo do canal sem
+      // mensagem: `session.resetByChannel.chatwoot` no openclaw.json (7 dias, pedido da Dani
+      // em 07/12/2026, para não guardar a conversa de um computador compartilhado).
+      // (Danielle Gurgel — Neurotrading)
+      continueSession: { channel: CANAL_CHATWOOT },
     });
   } catch (err) {
     log.error(

@@ -62,7 +62,7 @@ import {
   pickSummaryFromPayloads,
   resolveHeartbeatAckMaxChars,
 } from "./helpers.js";
-import { resolveCronSession } from "./session.js";
+import { type ContinueSessionRequest, resolveCronSession } from "./session.js";
 
 function matchesMessagingToolDeliveryTarget(
   target: MessagingToolSend,
@@ -108,6 +108,12 @@ export async function runCronIsolatedAgentTurn(params: {
   sessionKey: string;
   agentId?: string;
   lane?: string;
+  /**
+   * Continua a conversa da mesma sessionKey em vez de abrir uma sessão nova (ver
+   * ContinueSessionRequest em session.ts). Só o canal do chat do site passa isto; tarefas
+   * agendadas e ganchos seguem isolados. (Danielle Gurgel — Neurotrading, 07/12/2026)
+   */
+  continueSession?: ContinueSessionRequest;
 }): Promise<RunCronAgentTurnResult> {
   const defaultAgentId = resolveDefaultAgentId(params.cfg);
   const requestedAgentId =
@@ -211,6 +217,7 @@ export async function runCronIsolatedAgentTurn(params: {
     sessionKey: agentSessionKey,
     agentId,
     nowMs: now,
+    continueSession: params.continueSession,
   });
 
   // Resolve thinking level - job thinking > hooks.gmail.thinking > agent default
