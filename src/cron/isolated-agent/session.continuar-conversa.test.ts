@@ -3,8 +3,9 @@
  *
  * O caso de negócio (Danielle Gurgel — Neurotrading, 07/12/2026): no chat do site, a agente
  * esquecia a mensagem anterior a cada resposta, porque este executor sempre abria uma sessão
- * nova. Agora o canal do chat pede para continuar, até o prazo do canal sem mensagem
- * (7 dias para o chat, em `session.resetByChannel.chatwoot`). Tarefas agendadas não pedem e
+ * nova. Agora o canal do chat pede para continuar, até o prazo da regra de sessão sem mensagem
+ * (`session.resetByChannel.<canal>` se houver; senão o `session.reset` geral — no servidor,
+ * 1 ano, porque a Dani não quer que o Fellipe esqueça). Tarefas agendadas não pedem e
  * continuam isoladas.
  */
 import fs from "node:fs";
@@ -31,7 +32,8 @@ function configuracao(session: OpenClawConfig["session"] = {}): OpenClawConfig {
   return { session: { store: arquivoDoStore, ...session } } as OpenClawConfig;
 }
 
-// Prazo do chat como no servidor: 7 dias sem mensagem. A regra geral (WhatsApp) é de 1 ano.
+// Regra geral como no servidor (1 ano sem mensagem) e, de exemplo, um prazo próprio de 7 dias
+// para o canal do chat — para provar que o prazo do canal, quando existe, vence o geral.
 const SESSAO_DO_SERVIDOR = {
   reset: { mode: "idle" as const, idleMinutes: 525_600 },
   resetByChannel: { chatwoot: { mode: "idle" as const, idleMinutes: 10_080 } },
@@ -108,6 +110,19 @@ describe("resolveCronSession — continuar a conversa", () => {
       nowMs: AGORA,
       agentId: "olivia",
       continueSession: { channel: "outro-canal" },
+    });
+    expect(r.isNewSession).toBe(false);
+    expect(r.sessionEntry.sessionId).toBe("sessao-anterior");
+  });
+
+  it("sem prazo próprio do chat, vale a regra geral: 30 dias depois continua (o Fellipe não esquece)", () => {
+    gravarStore({ [CHAVE]: sessaoAnterior(30 * UM_DIA_MS) });
+    const r = resolveCronSession({
+      cfg: configuracao({ reset: SESSAO_DO_SERVIDOR.reset }),
+      sessionKey: CHAVE,
+      nowMs: AGORA,
+      agentId: "fellipe",
+      continueSession: { channel: "chatwoot" },
     });
     expect(r.isNewSession).toBe(false);
     expect(r.sessionEntry.sessionId).toBe("sessao-anterior");

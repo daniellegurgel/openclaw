@@ -939,10 +939,12 @@ async function processarMensagemChatwoot(
       // A sessão fica separada por agente: agent:<agentId>:chatwoot-conv-<id>.
       agentId: escolha.agentId,
       lane: "chatwoot-inbound",
-      // Continua a conversa (a agente lembra o que já foi dito) até o prazo do canal sem
-      // mensagem: `session.resetByChannel.chatwoot` no openclaw.json (7 dias, pedido da Dani
-      // em 07/12/2026, para não guardar a conversa de um computador compartilhado).
-      // (Danielle Gurgel — Neurotrading)
+      // Continua a conversa (a agente lembra o que já foi dito). O prazo é o da regra de
+      // sessão: `session.resetByChannel.chatwoot` se existir, senão o `session.reset` geral
+      // (no servidor, 1 ano — o mesmo do WhatsApp). A Dani quer que o Fellipe NÃO esqueça
+      // (07/12/2026). O esquecimento da Olivia em 7 dias, por causa de computador
+      // compartilhado, fica na janela de chat do site: ela abre conversa nova, e conversa
+      // nova é sessão nova. (Danielle Gurgel — Neurotrading)
       continueSession: { channel: CANAL_CHATWOOT },
     });
   } catch (err) {
