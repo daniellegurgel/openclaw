@@ -49,6 +49,7 @@ describe("enviarMensagemChatwoot — conta da conversa", () => {
       CFG,
       { accountId: 2, conversationId: 5 },
       "Oi, eu sou a Olivia.",
+      4,
     );
     expect(resultado).toEqual({ ok: true, messageId: 123 });
     expect(fetchFalso).toHaveBeenCalledTimes(1);
@@ -58,7 +59,7 @@ describe("enviarMensagemChatwoot — conta da conversa", () => {
   });
 
   it("a conversa da Neurotrading continua indo para a conta 1", async () => {
-    await enviarMensagemChatwoot(CFG, { accountId: 1, conversationId: 5 }, "Oi");
+    await enviarMensagemChatwoot(CFG, { accountId: 1, conversationId: 5 }, "Oi", 2);
     expect(fetchFalso.mock.calls[0][0]).toBe(
       "http://127.0.0.1:3000/api/v1/accounts/1/conversations/5/messages",
     );
@@ -72,6 +73,7 @@ describe("enviarMensagemChatwoot — conta da conversa", () => {
       semConta,
       { accountId: 2, conversationId: 5 },
       "Oi",
+      4,
     );
     expect(resultado.ok).toBe(true);
   });
@@ -81,13 +83,19 @@ describe("enviarMensagemChatwoot — conta da conversa", () => {
       CFG,
       { accountId: conta, conversationId: 5 },
       "Oi",
+      4,
     );
     expect(resultado).toEqual({ ok: false, error: "invalid_input" });
     expect(fetchFalso).not.toHaveBeenCalled();
   });
 
   it("número de conversa inválido não chama o Chatwoot", async () => {
-    const resultado = await enviarMensagemChatwoot(CFG, { accountId: 2, conversationId: 0 }, "Oi");
+    const resultado = await enviarMensagemChatwoot(
+      CFG,
+      { accountId: 2, conversationId: 0 },
+      "Oi",
+      4,
+    );
     expect(resultado).toEqual({ ok: false, error: "invalid_input" });
     expect(fetchFalso).not.toHaveBeenCalled();
   });

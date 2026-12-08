@@ -46,6 +46,8 @@
  *   integrations.chatwoot.apiToken  : "<user_access_token>"
  *   integrations.chatwoot.accountId : 1
  *   integrations.chatwoot.inboxId   : 1
+ *   integrations.chatwoot.agentBotByInbox : { "1": 1, "2": 1, "4": 3 }
+ *     (caixa → robô que assina as mensagens automáticas; ver publicarMensagemAutomatica)
  *
  * =============================================================================
  */
@@ -66,6 +68,13 @@ export type ChatwootConfig = {
   apiToken?: string;
   accountId?: number;
   inboxId?: number;
+  /**
+   * Robô do Chatwoot que assina as mensagens automáticas de cada caixa de entrada:
+   * número da caixa → número do robô (agent bot). Ex.: { "1": 1, "2": 1, "4": 3 }.
+   * Sem isso, a mensagem sai com o nome da usuária dona do apiToken.
+   * Ver publicarMensagemAutomatica. (Danielle Gurgel — Neurotrading, 2026-12-08)
+   */
+  agentBotByInbox?: Record<string, number>;
 };
 
 // =============================================================================
@@ -306,6 +315,79 @@ async function requisicaoChatwoot(
   }
 }
 
+// =============================================================================
+// QUEM ASSINA AS MENSAGENS AUTOMÁTICAS
+// (Danielle Gurgel — Neurotrading, 2026-12-08)
+//
+// Contexto de negócio:
+//   O OpenClaw fala com o Chatwoot usando o acesso (apiToken) da Danielle. Até
+//   08/12/2026 tudo o que ele publicava saía com o nome dela: na janela padrão do
+//   Chatwoot (a da masterclass), quem conversava com o Fellipe lia "DANIELLE GURGEL"
+//   embaixo de cada resposta, e no painel as respostas da Olivia e do Fellipe
+//   pareciam escritas por ela.
+//
+// Como resolve:
+//   O Chatwoot aceita, no envio da mensagem, sender_type "AgentBot" + sender_id:
+//   a mensagem passa a ser do robô (nome e foto dele), com o mesmo acesso de hoje,
+//   sem senha nova. Cada caixa tem o seu robô (integrations.chatwoot.agentBotByInbox):
+//   o site do Verde assina como Olivia; a masterclass e o WhatsApp, como Fellipe.
+//
+// Dois cuidados:
+//   - Se o robô não for da conta da conversa, o Chatwoot NÃO dá erro: ignora o pedido
+//     e põe o nome da dona do acesso (app/builders/messages/message_builder.rb,
+//     message_sender). Por isso a resposta do Chatwoot é conferida e, se o autor não
+//     for um robô, fica um aviso no log.
+//   - No painel, conversa respondida só pelo robô aparece em "Não atendidas" e fica
+//     fora do tempo de primeira resposta: o Chatwoot só conta resposta de pessoa. É a
+//     verdade — antes contava como atendida porque saía com o nome da Danielle.
+// =============================================================================
+
+/**
+ * Publica uma mensagem automática (de saída) numa conversa, assinada pelo robô da caixa.
+ *
+ * @param cw             - Config do Chatwoot, com o accountId da CONVERSA
+ * @param inboxId        - Caixa da conversa; escolhe o robô em agentBotByInbox
+ * @param conversationId - Número da conversa dentro da conta
+ * @param texto          - Texto já sanitizado
+ * @returns o id da mensagem criada, se o Chatwoot devolveu
+ * @throws o erro da requisição (cada chamador trata do seu jeito)
+ */
+async function publicarMensagemAutomatica(
+  cw: ChatwootConfig,
+  inboxId: number | undefined,
+  conversationId: number,
+  texto: string,
+): Promise<number | undefined> {
+  const robo = inboxId === undefined ? undefined : cw.agentBotByInbox?.[String(inboxId)];
+  if (robo === undefined) {
+    log.warn(
+      `caixa ${inboxId ?? "?"} sem robô em integrations.chatwoot.agentBotByInbox: a mensagem ` +
+        `da conta=${cw.accountId} conv=${conversationId} sai com o nome da dona do apiToken`,
+    );
+  }
+
+  const resultado = (await requisicaoChatwoot(
+    cw,
+    `/conversations/${conversationId}/messages`,
+    "POST",
+    {
+      content: texto,
+      message_type: "outgoing",
+      content_type: "text",
+      ...(robo === undefined ? {} : { sender_type: "AgentBot", sender_id: robo }),
+    },
+  )) as { id?: number; sender?: { type?: string } } | null;
+
+  if (robo !== undefined && resultado?.sender?.type !== "agent_bot") {
+    log.warn(
+      `o Chatwoot não aceitou o robô ${robo} como autor (conta=${cw.accountId} caixa=${inboxId} ` +
+        `conv=${conversationId}): a mensagem saiu com o nome da dona do apiToken. ` +
+        `O robô precisa ser da mesma conta da conversa.`,
+    );
+  }
+  return resultado?.id;
+}
+
 // Guard de concorrência: se duas mensagens do mesmo número chegam ao mesmo tempo,
 // a segunda espera a primeira terminar em vez de criar contato duplicado.
 // (Danielle Gurgel, 2026-02-25)
@@ -540,11 +622,13 @@ export function espelharMensagemEntrada(
 /**
  * Espelha uma mensagem de SAÍDA (bot → cliente) no Chatwoot.
  *
- * Chamada em dois lugares:
+ * Chamada em três lugares:
  *   1. process-message.ts — quando o bot responde automaticamente (auto-reply)
  *   2. outbound.ts — quando o CRM/n8n envia mensagem via CLI (openclaw agent --deliver)
+ *   3. extensions/neurotrading-api-meta — envios pela API oficial da Meta
  *
- * A mensagem aparece no Chatwoot como "outgoing".
+ * A mensagem aparece no Chatwoot como "outgoing", assinada pelo robô da caixa do
+ * espelho (agentBotByInbox[inboxId]); desde 2026-12-08, não mais pela dona do acesso.
  *
  * @param cfg   - Config geral do OpenClaw (precisa ter integrations.chatwoot)
  * @param phone - Telefone do cliente em formato E.164 (ex: "5511999999999")
@@ -568,11 +652,10 @@ export function espelharMensagemSaida(
     try {
       const contactId = await buscarOuCriarContato(cw, phone);
       const conversationId = await buscarOuCriarConversa(cw, contactId, phone);
-      await requisicaoChatwoot(cw, `/conversations/${conversationId}/messages`, "POST", {
-        content: textoSafe,
-        message_type: "outgoing",
-        content_type: "text",
-      });
+      // Assinada pelo robô da caixa do espelho (o Fellipe), não pela dona do acesso
+      // (2026-12-08). Só passa por aqui mensagem automática: resposta do agente
+      // (process-message.ts) ou envio do CRM/n8n/extensão (outbound.ts).
+      await publicarMensagemAutomatica(cw, cw.inboxId, conversationId, textoSafe);
     } catch (err) {
       // Correção item 10: log com stack para não perder detalhes do erro
       const detalheErro = err instanceof Error ? (err.stack ?? err.message) : String(err);
@@ -639,17 +722,24 @@ export type ConversaChatwoot = { accountId: number; conversationId: number };
  *   de mesmo número da Neurotrading. O token é o da usuária da integração, que é
  *   administradora das duas contas.
  *
+ * CORREÇÃO 2026-12-08: a resposta é assinada pelo robô da caixa (Olivia no Verde, Fellipe
+ *   na masterclass), não mais pela dona do acesso. Ver publicarMensagemAutomatica.
+ *
  * @param cfg      - Config geral do OpenClaw (precisa ter integrations.chatwoot)
  * @param conversa - Conta e número da conversa no Chatwoot (ver ConversaChatwoot)
  * @param texto    - Texto da mensagem a enviar
+ * @param inboxId  - Caixa de onde a conversa veio (escolhe o robô que assina). Sem ela,
+ *                   a mensagem sai com o nome da dona do acesso e fica aviso no log.
  * @returns        - { ok: true, messageId } se enviou, { ok: false, error } se falhou
  *
- * (Danielle Gurgel — Neurotrading, 2026-03-11; conta da conversa em 2026-12-07)
+ * (Danielle Gurgel — Neurotrading, 2026-03-11; conta da conversa em 2026-12-07;
+ *  robô que assina em 2026-12-08)
  */
 export async function enviarMensagemChatwoot(
   cfg: { integrations?: { chatwoot?: ChatwootConfig } },
   conversa: ConversaChatwoot,
   texto: string,
+  inboxId: number | undefined,
 ): Promise<{ ok: true; messageId?: number } | { ok: false; error: ErroEnvioChatwoot }> {
   // CORREÇÃO: usa config mínima (sem exigir inboxId nem accountId).
   // Para enviar mensagem numa conversa existente, só precisamos de baseUrl + apiToken;
@@ -679,18 +769,12 @@ export async function enviarMensagemChatwoot(
 
   try {
     // A conta da URL é a da conversa (ver ConversaChatwoot), não a do espelho do WhatsApp.
-    const resultado = (await requisicaoChatwoot(
+    const messageId = await publicarMensagemAutomatica(
       { ...cw, accountId },
-      `/conversations/${conversationId}/messages`,
-      "POST",
-      {
-        content: textoSafe,
-        message_type: "outgoing",
-        content_type: "text",
-      },
-    )) as { id?: number } | null;
-
-    const messageId = resultado?.id;
+      inboxId,
+      conversationId,
+      textoSafe,
+    );
     log.info(
       `enviarMensagemChatwoot: mensagem enviada para conta=${accountId} conv=${conversationId} ` +
       `(messageId=${messageId ?? "?"}, ${textoSafe.length} chars)`,

@@ -17,6 +17,11 @@
  * Revisado em: 2026-12-07 — cada projeto tem a sua conta no Chatwoot:
  *   7. A resposta, o check de handoff e a memória usam a conta de onde a mensagem veio
  *      — ver "POR QUE A CONTA DA CONVERSA", logo abaixo
+ * Revisado em: 2026-12-08 — a resposta sai com o nome do robô da caixa:
+ *   8. Resposta e mensagem de falha levam a caixa da mensagem, e a ponte assina com o
+ *      robô dela (Olivia no Verde, Fellipe na masterclass) em vez do nome da Danielle,
+ *      que o visitante da masterclass via embaixo de cada resposta — ver
+ *      publicarMensagemAutomatica, em ponte-chatwoot.ts
  *
  * -----------------------------------------------------------------------------
  * POR QUE A CONTA DA CONVERSA (2026-12-07)
@@ -755,14 +760,18 @@ const MENSAGEM_DE_FALHA =
   "Desculpe, estou com dificuldades técnicas no momento. " +
   "Por favor, tente novamente em alguns instantes.";
 
-/** Envia a mensagem de falha; se nem isso funcionar, só registra no log. */
+/**
+ * Envia a mensagem de falha; se nem isso funcionar, só registra no log.
+ * A caixa escolhe o robô que assina (2026-12-08), como na resposta normal.
+ */
 async function enviarMensagemDeFalha(
   cfg: ReturnType<typeof loadConfig>,
   conversa: ConversaChatwoot,
+  inboxId: number | undefined,
 ): Promise<void> {
   try {
     const enviarMensagemChatwoot = await getEnviarMensagemChatwoot();
-    await enviarMensagemChatwoot(cfg, conversa, MENSAGEM_DE_FALHA);
+    await enviarMensagemChatwoot(cfg, conversa, MENSAGEM_DE_FALHA, inboxId);
   } catch {
     log.warn(`Falha ao enviar mensagem de falha para ${chaveDaConversa(conversa)}`);
   }
@@ -910,7 +919,8 @@ async function processarMensagemChatwoot(
   dados: DadosMensagemChatwoot,
 ): Promise<void> {
   const sessionKey = chaveDaConversa(dados);
-  // Só conta e número: o que a ponte precisa para responder (não leva o texto adiante).
+  // Só conta e número: o que identifica a conversa (não leva o texto adiante). A caixa
+  // (dados.inboxId) vai à parte, para a ponte escolher o robô que assina (2026-12-08).
   const conversa: ConversaChatwoot = {
     accountId: dados.accountId,
     conversationId: dados.conversationId,
@@ -944,7 +954,7 @@ async function processarMensagemChatwoot(
       `Mensagem de ${sessionKey} sem agente: ${escolha.motivo}. ` +
         `Confira os vínculos (bindings) do canal "${CANAL_CHATWOOT}" no openclaw.json.`,
     );
-    await enviarMensagemDeFalha(cfg, conversa);
+    await enviarMensagemDeFalha(cfg, conversa, dados.inboxId);
     return;
   }
 
@@ -1013,7 +1023,7 @@ async function processarMensagemChatwoot(
       `Falha ao rodar agente ${escolha.agentId} para ${sessionKey}: ${err instanceof Error ? err.message : String(err)}`,
     );
     // Visitante não fica sem resposta
-    await enviarMensagemDeFalha(cfg, conversa);
+    await enviarMensagemDeFalha(cfg, conversa, dados.inboxId);
     return;
   }
 
@@ -1022,7 +1032,7 @@ async function processarMensagemChatwoot(
     log.warn(
       `Agente ${escolha.agentId} retornou erro para ${sessionKey}: ${resultado.error ?? "desconhecido"}`,
     );
-    await enviarMensagemDeFalha(cfg, conversa);
+    await enviarMensagemDeFalha(cfg, conversa, dados.inboxId);
     return;
   }
 
@@ -1036,7 +1046,8 @@ async function processarMensagemChatwoot(
   // Enviar resposta do agente de volta ao Chatwoot
   log.info(`Enviando resposta do agente para ${sessionKey} (${respostaAgente.length} chars)`);
 
-  const resultadoEnvio = await enviarMensagemChatwoot(cfg, conversa, respostaAgente);
+  // A caixa escolhe o robô que assina a resposta (Olivia, Fellipe) — 2026-12-08.
+  const resultadoEnvio = await enviarMensagemChatwoot(cfg, conversa, respostaAgente, dados.inboxId);
   if (resultadoEnvio.ok) {
     log.info(
       `Resposta enviada com sucesso para ${sessionKey} ` +

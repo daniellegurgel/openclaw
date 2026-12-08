@@ -607,6 +607,13 @@ export const OpenClawSchema = z
             apiToken: z.string().optional(),
             accountId: z.number().optional(),
             inboxId: z.number().optional(),
+            // Robô que assina as mensagens automáticas de cada caixa: número da caixa →
+            // número do robô no Chatwoot. Ver publicarMensagemAutomatica, em
+            // integrations/ponte-chatwoot.ts. (Danielle Gurgel — Neurotrading, 2026-12-08)
+            // Chave sem zero à esquerda: "04" nunca casaria com a caixa 4.
+            agentBotByInbox: z
+              .record(z.string().regex(/^[1-9]\d*$/), z.number().int().positive())
+              .optional(),
           })
           .strict()
           .optional(),
